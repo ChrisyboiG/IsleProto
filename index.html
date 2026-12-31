@@ -25,7 +25,7 @@ import {ImprovedNoise} from 'three/addons/math/ImprovedNoise.js';
 import {VRButton} from 'three/addons/webxr/VRButton.js';
 
 // Tuning
-const HAND_R = 0.08, ARM = 1.0, GRAVITY = 9.8, BOOST = 1.6, MAX_SPEED = 10;
+const HAND_R = 0.08, ARM = 1.0, GRAVITY = 9.8, BOOST = 1.3, MAX_SPEED = 8;
 const GRIP = 1;           // hand friction: 0 is ice, 1 is no slipping
 const SLIDE = 0.35;    // how fast you slip down while holding on, m/s
 
@@ -243,7 +243,7 @@ island(19.5,-30,8, [[18,-31,3.5],[13,-30,1.5]]);
 island(-17,-9,8.5, [[-18,-9,4]]);
 island(-5,-38,13, [[-3,-36,4]], 3.5);
 
-crate(4,0,-3); crate(4.9,0,-3); crate(4.5,.8,-3); barrel(2.8,3); barrel(3.6,2.6); barrel(-1,-15);
+crate(4,0,-3); crate(4.9,0,-3); crate(4.5,.8,-3); barrel(2.8,3); barrel(3.6,2.6); barrel(-2.3,-14.3);
 cave(-18,-9,0); cave(-3,-36,1.4);
 for(const [x,z,s] of [[0,-7.5,1.4],[0,-9.5,1.4],[-8.5,-4,1.4],[-10.5,-6,1.2],[-2,-23.5,1.4],[-3,-25.5,1.4]]){
   part(B(s,.3,s), WOOD, x,-.25,z); solid(x,-.25,z, s,.3,s);
@@ -449,6 +449,68 @@ function tutorial(dt, pushed){
   panel.position.lerp(head.clone().addScaledVector(look,1.4).add(new THREE.Vector3(0,.25,0)), Math.min(1,4*dt));
 }
 
+// Watchtower with a ladder
+for(const x of [-.9,.9]) for(const z of [-.9,.9]){ part(C(.1,.12,4,6), DARK, x,2,-16+z); solid(x,2,-16+z,.22,4,.22); }
+part(B(2.4,.2,2.4), WOOD, 0,4,-16); solid(0,4,-16,2.4,.2,2.4);
+for(let y=.5;y<4.4;y+=.5){ part(B(.12,.1,1), WOOD, 1.35,y,-16); solid(1.35,y,-16,.12,.1,1); }
+part(new THREE.ConeGeometry(.5,.6,4), RUST, -.8,4.4,-16.8);
+// Bouncy mushrooms
+const shrooms = [[-2.2,-1.5],[2,-19],[-13,-6]].map(([x,z]) => {
+  const y = ground(x,z);
+  part(C(.18,.25,.4), 0xf2ead3, x,y+.2,z); part(C(.3,.65,.25,9), 0xd63c3c, x,y+.42,z);
+  cyls.push({x,z,r:.55,y0:y,y1:y+.54});
+  return {x,z,top:y+.54};
+});
+// Campfire
+for(let i=0;i<5;i++){ const a=i*1.26; part(rock(.14), STONE, -2+Math.cos(a)*.4, .08, 2+Math.sin(a)*.4); }
+const flame = part(new THREE.ConeGeometry(.18,.5,5), 0xf28c28, -2,.3,2);
+// Golden cogs to find
+const gold = [[0,4.6,-16],[17,5.5,-31],[-18,.7,-9],[-3,.7,-36],[-9.5,ground(-9.5,-41.9)+.6,-41.9]].map(([x,y,z]) =>
+  part(new THREE.TorusGeometry(.2,.08,4,8), 0xffd23f, x,y,z));
+let found = 0, audio;
+function beep(freq){
+  audio ??= new AudioContext(); audio.resume();
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.frequency.value = freq; g.gain.setValueAtTime(.2,t); g.gain.exponentialRampToValueAtTime(.001,t+.3);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(t+.3);
+}
+const board = document.createElement('canvas'); board.width=512; board.height=128;
+const boardTex = new THREE.CanvasTexture(board); boardTex.colorSpace = THREE.SRGBColorSpace;
+const goldSign = new THREE.Sprite(new THREE.SpriteMaterial({map:boardTex})); goldSign.scale.set(1.6,.4,1); goldSign.position.set(2,1.4,1.5); scene.add(goldSign);
+function writeGold(){
+  const g = board.getContext('2d'); g.fillStyle='#123c4a'; g.fillRect(0,0,512,128); g.fillStyle='#ffd23f'; g.font='40px sans-serif'; g.textAlign='center';
+  g.fillText(found<5 ? `Golden cogs found: ${found}/5` : 'You found every golden cog!', 256,78); boardTex.needsUpdate = true;
+}
+writeGold();
+// Seagulls
+const gulls = [0,1,2,3,4].map(() => {
+  const g = new THREE.Group(); scene.add(g);
+  g.wings = [-1,1].map(k => { const w = new THREE.Group(); g.add(w); part(B(.5,.04,.2), 0xffffff, k*.25,0,0, w); return w; });
+  return g;
+});
+let time = 0;
+function extras(dt){
+  time += dt;
+  flame.scale.y = 1 + Math.sin(time*11)*.2;
+  gulls.forEach((g,i) => {
+    const a = time*.25 + i*1.3, r = 9+i*2;
+    g.position.set(Math.cos(a)*r, 8+i*.5+Math.sin(time+i), -15+Math.sin(a)*r); g.rotation.y = -a;
+    g.wings.forEach((w,k) => w.rotation.z = (k?1:-1)*Math.sin(time*6+i)*.4);
+  });
+  readHead();
+  for(const c of gold){
+    if(!c.visible) continue;
+    c.rotation.y += 2*dt;
+    if(head.distanceTo(c.position) < .45 || hands.some(h => h.source && h.mesh.position.distanceTo(c.position) < .35)){
+      c.visible = false; found++; writeGold(); beep(500+found*120);
+    }
+  }
+  for(const m of shrooms){
+    const feet = head.y-.5;
+    if(Math.hypot(head.x-m.x, head.z-m.z) < .7 && feet > m.top-.15 && feet < m.top+.15 && velocity.y <= .1){ velocity.y = 8; beep(220); }
+  }
+}
+
 let sailing = 0, side = 0, touching = false;
 function play(dt){
   for(const h of hands){
@@ -500,7 +562,10 @@ function update(dt){
     const moved = h.prev ? local.clone().sub(h.prev) : new THREE.Vector3();
     h.prev = local;
     moveHand(h, target);
-    if(!h.planted){ // a little leeway so a hand skimming the floor still grips
+    const out = moved.dot(h.normal); // positive when you lift your hand off
+    const depth = h.pos.clone().sub(target).dot(h.normal);
+    if(h.planted && out > 0.003 && depth < 0.03) h.planted = false;
+    else if(!h.planted && velocity.length() < 1 && out <= 0.001){ // a little leeway so a hand skimming the floor still grips
       const near = contact(h.pos, HAND_R+0.04);
       if(near){ h.normal.copy(near.n); h.planted = true; }
     }
@@ -542,6 +607,7 @@ function update(dt){
     h.grip.getWorldQuaternion(h.mesh.quaternion); // hand turns with your wrist
   }
   play(dt);
+  extras(dt);
   tutorial(dt, count ? shift.length() : 0);
   readHead();
   if(head.y < -1) respawn();
