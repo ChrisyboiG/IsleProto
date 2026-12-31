@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scrapwing Isles</title>
+<style>
+  body{margin:0;overflow:hidden;font-family:system-ui,sans-serif}
+  #help{position:fixed;left:16px;top:16px;max-width:280px;padding:12px 16px;background:#123c4a;color:#fff;border-radius:6px;line-height:1.4}
+  #help h1{font-size:20px;margin:0 0 6px}
+  #help p{margin:0}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="help"><h1>Scrapwing Isles</h1><p>Press Enter VR, then push the ground and walls with your hands to move. Grip picks up scrap. Bring 5 pieces to the raft to add a sail. Right stick turns.</p></div>
+<script type="module">
+import * as THREE from 'three';
+import {ImprovedNoise} from 'three/addons/math/ImprovedNoise.js';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+// Tuning
+const HAND_R = 0.08, ARM = 1.0, GRAVITY = 9.8, BOOST = 1.15, MAX_SPEED = 7, UNSTICK = 0.02;
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87c4ee);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x446677, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(3, 8, 5);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 500);
+camera.position.set(0, 1.6, 0);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+// World
+const boxes = [], cyls = [];
+const mats = {};
+const mat = c => mats[c] ??= new THREE.MeshLambertMaterial({color:c, flatShading:true});
+function part(geo, color, x=0,y=0,z=0, parent=scene){
+  const m = new THREE.Mesh(geo, mat(color)); m.position.set(x,y,z); parent.add(m); return m;
+}
+const B=(w,h,d)=>new THREE.BoxGeometry(w,h,d), C=(a,b,h,n=7)=>new THREE.CylinderGeometry(a,b,h,n);
+const rock=r=>new THREE.IcosahedronGeometry(r,0);
+const solid=(x,y,z,w,h,d)=>{ const b=new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(x,y,z), new THREE.Vector3(w,h,d)); boxes.push(b); return b; };
+const SAND=0xe6cc80, WOOD=0x8c5933, DARK=0x5a3a24, RUST=0xb35933, LEAF=0x3f9b4f, GRASS=0x79b85a, STONE=0x8a8f98, METAL=0x6d7b84;
+
+function palm(x,z){
+  const y0 = ground(x,z);
+  for(let i=0;i<6;i++) part(C(.13,.17,.6,6), WOOD, x+i*i*.02, y0+.3+i*.55, z).rotation.z = -i*.04;
+  for(let i=0;i<7;i++){
+    const g = new THREE.Group(); g.position.set(x+.55,y0+3.4,z); g.rotation.y = i*.9; scene.add(g);
+    const leaf = part(new THREE.ConeGeometry(.3,1.7,4), LEAF, .75,-.1,0, g);
+    leaf.rotation.z = -1.8; leaf.scale.z = .2;
+  }
+  solid(x+.15,y0+1.6,z, .35,3.2,.35);
+}
+function boulder(x,z,r){
+  const y0 = ground(x,z);
+  part(rock(r), STONE, x,y0+r*.4,z).rotation.set(x,z,r);
+  solid(x,y0+r*.45,z, r*1.4,r*1.2,r*1.4);
+}
+function crate(x,y,z,s=.8){
+  part(B(s,s,s), WOOD, x,y+s/2,z);
+  for(const dy of [.06,s-.06]) part(B(s+.04,.08,s+.04), DARK, x,y+dy,z);
+  solid(x,y+s/2,z, s,s,s);
+}
+function barrel(x,z){
+  part(C(.35,.35,.9,9), RUST, x,.45,z);
+  for(const y of [.2,.7]) part(C(.37,.37,.08,9), METAL, x,y,z);
+  cyls.push({x,z,r:.36,y0:0,y1:.9});
+}
+
+// Island generator: new hills, peaks and coastline on every page load
+const SEED = Math.random()*1000, lands = [];
+let seed = SEED*1e4|0;
+const rnd = () => (seed = (seed*1664525 + 1013904223)>>>0) / 4294967296;
+const perlin = new ImprovedNoise();
+const ease = t => { t = THREE.MathUtils.clamp(t,0,1); return t*t*(3-2*t); };
+const noise = (x,z) => perlin.noise(x, z, SEED%256);
+function fbm(x,z,layers=4){
+  let v=0, amp=1;
+  for(let i=0;i<layers;i++){ v += noise(x,z)*amp; x=x*2.03+7.1; z=z*2.03+3.7; amp*=.5; }
+  return v;
+}
+function heightAt(l,x,z){
+  const R = l.r*(.93 + .18*fbm(x*.17+l.x, z*.17+l.z, 3));
+  const wx = x + 3*fbm(x*.08+11, z*.08), wz = z + 3*fbm(x*.08, z*.08+23); // warp for twisty shapes
+  const size = Math.min(1, l.r/11);
+  let h = .45 + fbm(wx*.11, wz*.11)*2.4*size              // rolling hills
+    + (1-Math.abs(noise(wx*.22, wz*.22)))**3 * size       // ridges
+    + fbm(x*.7, z*.7, 2)*.12;                             // small bumps
+  h = Math.max(.08, h);
+  for(const p of l.peaks) h += p.h*ease(1-Math.hypot(wx-p.x,wz-p.z)/p.r)**1.6;
+  for(const [fx,fz,fr] of l.flats) h *= ease((Math.hypot(x-fx,z-fz)-fr)/2.5);
+  return -2.5 + (2.5+h)*ease((R-Math.hypot(x-l.x,z-l.z))/(l.r*.35));
+}
+function ground(x,z){
+  let y = -2.5;
+  for(const l of lands) if(Math.hypot(x-l.x,z-l.z) < l.r*1.2) y = Math.max(y, heightAt(l,x,z));
+  return y;
+}
+function slopeNormal(x,z){
+  const e=.1;
+  return new THREE.Vector3(ground(x-e,z)-ground(x+e,z), 2*e, ground(x,z-e)-ground(x,z+e)).normalize();
+}
+function island(x,z,r,flats=[],peak=0){
+  const l = {x,z,r,flats,peaks:[]}; lands.push(l);
+  if(peak) l.peaks.push({x:x-r*.35, z:z-r*.3, r:r*.5, h:peak});
+  const size = r*2.5, seg = Math.ceil(size*2.5);
+  const geo = new THREE.PlaneGeometry(size,size,seg,seg).rotateX(-Math.PI/2);
+  const p = geo.attributes.position;
+  for(let i=0;i<p.count;i++) p.setXYZ(i, p.getX(i)+x, heightAt(l,p.getX(i)+x,p.getZ(i)+z), p.getZ(i)+z);
+  geo.computeVertexNormals();
+  const nor = geo.attributes.normal, colors = [], c = new THREE.Color();
+  const sand = new THREE.Color(0xe6cc80), grass = new THREE.Color(0x7dbb57), deep = new THREE.Color(0x4f8f45),
+        stone = new THREE.Color(0x8a8f98), pale = new THREE.Color(0xdfe5e8);
+  for(let i=0;i<p.count;i++){ // every vertex gets a blended colour
+    const vx=p.getX(i), y=p.getY(i), vz=p.getZ(i), n=fbm(vx*.3, vz*.3, 3);
+    c.copy(sand).lerp(grass, ease((y-.08+n*.2)/.35)).lerp(deep, ease(n*1.5+.2)*ease((y-.4)/.6))
+     .lerp(stone, ease((.86-nor.getY(i))/.18)*ease((y-.1)/.4)).lerp(pale, ease((y-4+n)/1.2));
+    colors.push(c.r,c.g,c.b);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors,3));
+  scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({vertexColors:true})));
+}
+// Cavern: a hollow rock dome with one doorway
+const domes = [], DOME = 3.2;
+const angleGap = (a,b) => Math.abs(Math.atan2(Math.sin(a-b), Math.cos(a-b)));
+const doorway = (d,x,y,z) => y < 2 && angleGap(Math.atan2(z-d.z, x-d.x), d.door) < .45;
+function cave(x,z,door){
+  const d = {x,z,door}; domes.push(d);
+  const geo = new THREE.SphereGeometry(DOME,28,10,0,Math.PI*2,0,Math.PI/2).toNonIndexed();
+  const p = geo.attributes.position, keep = [], colors = [], c = new THREE.Color();
+  for(let i=0;i<p.count;i+=3){
+    const v = [0,1,2].map(k => new THREE.Vector3().fromBufferAttribute(p,i+k));
+    const m = v[0].clone().add(v[1]).add(v[2]).divideScalar(3);
+    if(doorway(d, x+m.x, m.y, z+m.z)) continue;
+    for(const q of v){
+      const n = fbm(q.x*.8+q.y, q.z*.8, 3);
+      c.set(0x7c8088).lerp(new THREE.Color(0x5f8f4a), ease((q.y-2.2+n)/.8)).multiplyScalar(1+n*.25);
+      colors.push(c.r,c.g,c.b);
+      q.multiplyScalar(1+n*.08); keep.push(q.x+x, q.y, q.z+z);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(keep,3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors,3));
+  g.computeVertexNormals();
+  scene.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({vertexColors:true, side:THREE.DoubleSide})));
+  const glow = new THREE.PointLight(0x66e0ff, 8, 7); glow.position.set(x,2,z); scene.add(glow);
+  for(let i=0;i<7;i++){
+    const a = door + 1 + i*.7, cx = x+Math.cos(a)*2.4, cz = z+Math.sin(a)*2.4;
+    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(.15+(i%3)*.08), new THREE.MeshBasicMaterial({color: i%2?0x66e0ff:0xc58bff}));
+    gem.position.set(cx,.25,cz); gem.scale.y = 2; scene.add(gem);
+  }
+  crate(x-Math.cos(door)*1.7, 0, z-Math.sin(door)*1.7, .6);
+}
+
+function decorate(){
+  for(const l of lands){
+    let trees=0;
+    for(let i=0;i<l.r*l.r*2.5;i++){
+      const x=l.x+(rnd()*2-1)*l.r, z=l.z+(rnd()*2-1)*l.r, y=ground(x,z), up=slopeNormal(x,z).y;
+      if(y<0 || l.flats.some(f => Math.hypot(x-f[0],z-f[1]) < f[2]+.5)) continue;
+      if(up<.75){ if(rnd()<.08) boulder(x,z,.2+rnd()*.3); }
+      else if(y<.5){ if(rnd()<.05 && trees<l.r){ palm(x,z); trees++; } }
+      else if(y<3 && rnd()<.07 && trees<l.r*2){
+        trees++; part(C(.1,.14,.8,5),DARK,x,y+.3,z);
+        for(let k=0;k<3;k++) part(new THREE.ConeGeometry(.7-k*.17,.8,6), LEAF, x,y+.9+k*.4,z);
+        solid(x,y+1,z,.3,2,.3);
+      }
+      else if(y<3){
+        part(new THREE.ConeGeometry(.08,.25,4), LEAF, x,y+.08,z);
+        if(rnd()<.12) part(rock(.06), rnd()<.5?0xf2d14b:0xe87aa0, x+.15,y+.12,z);
+      }
+    }
+  }
+}
+
+island(0,0,7.2, [[0,0,3],[4.4,-3,1.5],[6,0,1]]);
+island(0,-16,6.5, [[0,-16,1.5]]);
+island(19.5,-30,8, [[18,-31,3.5],[13,-30,1.5]]);
+island(-17,-9,8.5, [[-18,-9,4]]);
+island(-5,-38,13, [[-3,-36,4]], 3.5);
+
+crate(4,0,-3); crate(4.9,0,-3); crate(4.5,.8,-3); barrel(2.8,3); barrel(3.6,2.6); barrel(-1,-15);
+cave(-18,-9,0); cave(-3,-36,1.4);
+for(const [x,z,s] of [[0,-7.5,1.4],[0,-9.5,1.4],[-8.5,-4,1.4],[-10.5,-6,1.2],[-2,-23.5,1.4],[-3,-25.5,1.4]]){
+  part(B(s,.3,s), WOOD, x,-.25,z); solid(x,-.25,z, s,.3,s);
+}
+decorate();
+// shipwreck to climb
+for(let i=0;i<6;i++){
+  const h = 1.6+(i%3)*.7, z = -33+i*.8;
+  part(B(.35,h,.7), i%2?WOOD:DARK, 20,h/2,z); solid(20,h/2,z, .35,h,.8);
+}
+part(C(.16,.2,5), DARK, 17,2.5,-31); solid(17,2.5,-31, .34,5,.34);
+part(B(2.4,.15,.15), DARK, 17,4,-31); solid(17,4,-31, 2.4,.18,.18);
+for(let i=0;i<12;i++){
+  const c = part(rock(1.5), 0xffffff, Math.cos(i*2.4)*45, 14+i%4*2, Math.sin(i*2.4)*45);
+  c.scale.set(2.5,.7,1.3);
+}
+const water = new THREE.Mesh(new THREE.PlaneGeometry(300,300,60,60), new THREE.MeshLambertMaterial({color:0x1f7fa8, flatShading:true}));
+water.rotation.x = -Math.PI/2; water.position.y = -.8; scene.add(water);
+const wp = water.geometry.attributes.position;
+for(let i=0;i<wp.count;i++) wp.setZ(i, Math.random()*.25-.15);
+
+// Raft
+const raft = new THREE.Group(); raft.position.set(9.3,0,0); scene.add(raft);
+for(let i=0;i<8;i++) part(C(.25,.25,4), i%2?WOOD:DARK, -1.75+i*.5,-.25,0, raft).rotation.x = Math.PI/2;
+const deck = solid(9.3,-.25,0, 4,.5,4);
+part(B(.8,.6,.8), METAL, -1,.3,1.2, raft);
+const bench = solid(8.3,.3,1.2, .8,.6,.8);
+const button = part(C(.18,.2,.15,8), 0xd63c3c, 1.2,.75,-1.2, raft);
+part(C(.08,.1,.7), METAL, 1.2,.35,-1.2, raft);
+const sail = new THREE.Group(); sail.visible = false; raft.add(sail);
+part(C(.09,.11,3.5), DARK, 0,1.75,0, sail);
+part(new THREE.ConeGeometry(1.4,2.4,3), 0xf2ead3, 0,2.2,0, sail).scale.z = .08;
+
+const canvas = document.createElement('canvas'); canvas.width=512; canvas.height=128;
+const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace;
+const sign = new THREE.Sprite(new THREE.SpriteMaterial({map:tex})); sign.scale.set(2,.5,1); sign.position.set(-1,1.6,1.2); raft.add(sign);
+let banked = 0; const NEED = 5;
+function write(){
+  const g = canvas.getContext('2d');
+  g.fillStyle='#123c4a'; g.fillRect(0,0,512,128); g.fillStyle='#fff'; g.font='40px sans-serif'; g.textAlign='center';
+  g.fillText(banked<NEED ? `Bring scrap here: ${banked}/${NEED}` : 'Hit the red button to sail', 256,78);
+  tex.needsUpdate = true;
+}
+write();
+
+const scraps = [[1,-2],[-3,1],[1.5,-16],[-2,-14],[-17,-11],[-15,-8],[19,-28],[-19,-9],[-3,-37]].map(([x,z],i)=>{
+  const geo = i%2 ? new THREE.TorusGeometry(.14,.06,4,8) : C(.07,.07,.4,6);
+  const m = part(geo, i%2 ? 0xd9a441 : 0xaab7c0, x,ground(x,z)+.2,z); m.rotation.set(1,i,.5); return m;
+});
+
+// Returns how to push a sphere out of a box, or null if they don't touch
+function contact(p, r){
+  for(const b of boxes){
+    const q = b.clampPoint(p, new THREE.Vector3());
+    const n = p.clone().sub(q);
+    const d = n.length();
+    if(d >= r) continue;
+    if(d > 1e-6){ n.divideScalar(d); return {n, depth:r-d}; }
+    // centre is inside the box: leave by the nearest face
+    let best = {depth:Infinity};
+    for(const a of ['x','y','z']){
+      for(const [dist,s] of [[p[a]-b.min[a],-1],[b.max[a]-p[a],1]]){
+        if(dist+r < best.depth) best = {depth:dist+r, n:new THREE.Vector3().setComponent('xyz'.indexOf(a), s)};
+      }
+    }
+    return best;
+  }
+  for(const c of cyls){
+    const dx = p.x-c.x, dz = p.z-c.z, rad = Math.hypot(dx,dz) || 1e-6, k = Math.min(1, c.r/rad);
+    const n = new THREE.Vector3(dx-dx*k, p.y-THREE.MathUtils.clamp(p.y,c.y0,c.y1), dz-dz*k), d = n.length();
+    if(d >= r) continue;
+    if(d > 1e-6) return {n:n.divideScalar(d), depth:r-d};
+    const top = c.y1-p.y, side = c.r-rad;
+    return top < side ? {n:new THREE.Vector3(0,1,0), depth:top+r} : {n:new THREE.Vector3(dx/rad,0,dz/rad), depth:side+r};
+  }
+  for(const d of domes){
+    const off = new THREE.Vector3(p.x-d.x, p.y, p.z-d.z), dist = off.length(), gap = dist-DOME;
+    if(p.y < 0 || Math.abs(gap) >= r+.15 || doorway(d,p.x,p.y,p.z)) continue;
+    return {n:off.divideScalar(gap<0 ? -dist : dist), depth:r+.15-Math.abs(gap)};
+  }
+  const h = ground(p.x,p.z);
+  if(h > -2.4 && p.y-h < 1){
+    const n = slopeNormal(p.x,p.z), d = (p.y-h)*n.y;
+    if(d < r) return {n, depth:r-d};
+  }
+  return null;
+}
+
+// Move the player in small steps so fast flings don't pass through walls
+const head = new THREE.Vector3();
+function readHead(){ rig.updateMatrixWorld(true); camera.getWorldPosition(head); }
+function moveBody(delta){
+  const steps = Math.max(1, Math.ceil(delta.length()/0.08));
+  const step = delta.clone().divideScalar(steps);
+  let grounded = false;
+  for(let i=0;i<steps;i++){
+    rig.position.add(step);
+    for(const down of [0.2, 0.6]){
+      readHead();
+      const c = contact(head.clone().setY(head.y-down), 0.2);
+      if(!c) continue;
+      rig.position.addScaledVector(c.n, c.depth);
+      if(c.n.y > 0.6) grounded = true;
+    }
+  }
+  return grounded;
+}
+
+const hands = [0,1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  const mesh = new THREE.Mesh(new THREE.IcosahedronGeometry(HAND_R,1), mat(0x333333));
+  scene.add(mesh);
+  rig.add(grip);
+  const h = {grip, mesh, pos:new THREE.Vector3(), normal:new THREE.Vector3(), planted:false, ready:false, source:null};
+  grip.addEventListener('connected', e => { h.source = e.data; h.ready = false; });
+  grip.addEventListener('disconnected', () => { h.source = null; h.ready = false; });
+  return h;
+});
+
+function reach(h){
+  readHead();
+  return h.grip.getWorldPosition(new THREE.Vector3()).sub(head).clampLength(0, ARM).add(head);
+}
+
+function moveHand(h, target){
+  const move = target.clone().sub(h.pos);
+  const steps = Math.max(1, Math.ceil(move.length()/0.04));
+  move.divideScalar(steps);
+  for(let i=0;i<steps;i++){
+    h.pos.add(move);
+    const c = contact(h.pos, HAND_R);
+    if(c){
+      h.pos.addScaledVector(c.n, c.depth + 0.001);
+      h.normal.copy(c.n);
+      h.planted = true;
+      return;
+    }
+  }
+}
+
+const velocity = new THREE.Vector3();
+let history = [], wasPlanted = false, turned = false;
+
+function respawn(){
+  dock();
+  rig.position.set(0,0,0);
+  velocity.set(0,0,0);
+  history = []; wasPlanted = false;
+  hands.forEach(h => { h.ready = false; h.planted = false; });
+}
+
+function snapTurn(){
+  const right = hands.find(h => h.source?.handedness === 'right');
+  const x = right?.source.gamepad?.axes[2] ?? 0;
+  if(Math.abs(x) < 0.3) turned = false;
+  else if(Math.abs(x) > 0.7 && !turned){
+    turned = true;
+    const angle = -Math.sign(x)*Math.PI/6, up = new THREE.Vector3(0,1,0);
+    readHead();
+    rig.position.sub(head).applyAxisAngle(up, angle).add(head);
+    rig.rotateY(angle);
+    hands.forEach(h => { h.ready = false; h.planted = false; });
+  }
+}
+
+// Tutorial panel that floats in front of you
+const tc = document.createElement('canvas'); tc.width=768; tc.height=192;
+const tt = new THREE.CanvasTexture(tc); tt.colorSpace = THREE.SRGBColorSpace;
+const panel = new THREE.Sprite(new THREE.SpriteMaterial({map:tt, depthTest:false})); panel.scale.set(1,.25,1); scene.add(panel);
+const lessons = [
+  ['Put your hands on the ground','and push backward to move'],
+  ['Flick the right stick','to turn'],
+  ['Reach for a gear or pipe','and hold grip to pick it up'],
+  ['Carry it to the grey bench','on your raft, then let go'],
+  ['Deliver 5 pieces, then','touch the red button to sail'],
+];
+let lesson = 0, walked = 0, shown = -1;
+function tutorial(dt, pushed){
+  walked += pushed;
+  const done = [walked>3, turned, hands.some(h=>h.held), banked>0, side===1][lesson];
+  if(done) lesson++;
+  panel.visible = lesson < lessons.length;
+  if(!panel.visible) return;
+  if(shown !== lesson){
+    shown = lesson;
+    const g = tc.getContext('2d'); g.fillStyle='#123c4a'; g.fillRect(0,0,768,192);
+    g.fillStyle='#fff'; g.textAlign='center'; g.font='44px sans-serif';
+    lessons[lesson].forEach((t,i) => g.fillText(t,384,80+i*60)); tt.needsUpdate = true;
+  }
+  readHead();
+  const look = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  panel.position.lerp(head.clone().addScaledVector(look,1.4).add(new THREE.Vector3(0,.25,0)), Math.min(1,4*dt));
+}
+
+let sailing = 0, side = 0, touching = false;
+function play(dt){
+  for(const h of hands){
+    if(!h.source) continue;
+    const grab = h.source.gamepad?.buttons[1]?.pressed;
+    if(grab && !h.was) h.held = scraps.find(o => o.visible && !hands.some(k => k.held===o) && o.position.distanceTo(h.mesh.position) < .35);
+    if(h.held){
+      h.held.position.copy(h.mesh.position);
+      if(!grab){
+        const local = raft.worldToLocal(h.held.position.clone());
+        if(Math.hypot(local.x+1, local.z-1.2) < 1){ h.held.visible = false; banked++; sail.visible = banked>=NEED; write(); }
+        else { let n = 0; while(n++<80 && h.held.position.y > -.6 && !contact(h.held.position,.15)) h.held.position.y -= .05; }
+        h.held = null;
+      }
+    }
+    h.was = grab;
+  }
+  const hit = hands.some(h => h.source && h.mesh.position.distanceTo(button.getWorldPosition(new THREE.Vector3())) < .28);
+  if(hit && !touching && banked>=NEED && !sailing){ side = 1-side; sailing = 1; }
+  touching = hit;
+  if(sailing){
+    const goal = side ? -30 : 0, dz = THREE.MathUtils.clamp(goal-raft.position.z, -3*dt, 3*dt);
+    readHead();
+    const aboard = Math.abs(head.x-raft.position.x) < 2.2 && Math.abs(head.z-raft.position.z) < 2.2;
+    raft.position.z += dz;
+    for(const b of [deck,bench]) b.translate(new THREE.Vector3(0,0,dz));
+    if(aboard){ rig.position.z += dz; hands.forEach(h => { if(h.planted) h.pos.z += dz; }); }
+    if(raft.position.z === goal || Math.abs(raft.position.z-goal) < .001) sailing = 0;
+  }
+}
+function dock(){
+  const dz = -raft.position.z; raft.position.z = 0; side = 0; sailing = 0;
+  for(const b of [deck,bench]) b.translate(new THREE.Vector3(0,0,dz));
+}
+
+function update(dt){
+  snapTurn();
+  const shift = new THREE.Vector3();
+  let count = 0;
+  for(const h of hands){
+    h.mesh.visible = !!h.source;
+    if(!h.source){ h.planted = false; continue; }
+    const target = reach(h);
+    if(!h.ready || h.pos.distanceTo(target) > ARM){ h.pos.copy(target); h.planted = false; h.ready = true; }
+    if(h.planted && target.clone().sub(h.pos).dot(h.normal) > UNSTICK) h.planted = false;
+    if(!h.planted) moveHand(h, target);
+    if(h.planted){ shift.add(h.pos).sub(target); count++; }
+  }
+
+  if(count){
+    shift.divideScalar(count);
+    moveBody(shift);
+    history.push(shift.clone().divideScalar(dt));
+    if(history.length > 6) history.shift();
+    velocity.set(0,0,0);
+    wasPlanted = true;
+  } else {
+    if(wasPlanted){ // let go: fling
+      history.forEach(v => velocity.add(v));
+      velocity.multiplyScalar(BOOST/history.length).clampLength(0, MAX_SPEED);
+      history = []; wasPlanted = false;
+    }
+    velocity.y -= GRAVITY*dt;
+    if(moveBody(velocity.clone().multiplyScalar(dt))){
+      velocity.y = Math.max(velocity.y, 0);
+      const drag = Math.max(0, 1 - 10*dt);
+      velocity.x *= drag; velocity.z *= drag;
+    }
+  }
+
+  for(const h of hands) if(h.source) h.mesh.position.copy(h.planted ? h.pos : reach(h));
+  play(dt);
+  tutorial(dt, count ? shift.length() : 0);
+  readHead();
+  if(head.y < -1) respawn();
+}
+
+renderer.xr.addEventListener('sessionstart', respawn);
+renderer.xr.addEventListener('sessionend', () => {
+  rig.position.set(0,0,0); rig.rotation.set(0,0,0);
+  camera.position.set(0,1.6,0); camera.quaternion.identity();
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1/45);
+  if(renderer.xr.isPresenting && dt > 0) update(dt);
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  if(renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
