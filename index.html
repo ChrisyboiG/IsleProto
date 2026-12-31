@@ -25,8 +25,8 @@ import {ImprovedNoise} from 'three/addons/math/ImprovedNoise.js';
 import {VRButton} from 'three/addons/webxr/VRButton.js';
 
 // Tuning
-const HAND_R = 0.08, ARM = 1.0, GRAVITY = 9.8, BOOST = 1.15, MAX_SPEED = 7;
-const GRIP = 0.85;     // hand friction: 0 is ice, 1 is no slipping
+const HAND_R = 0.08, ARM = 1.0, GRAVITY = 9.8, BOOST = 1.6, MAX_SPEED = 10;
+const GRIP = 1;           // hand friction: 0 is ice, 1 is no slipping
 const SLIDE = 0.35;    // how fast you slip down while holding on, m/s
 
 const renderer = new THREE.WebGLRenderer({antialias:true});
@@ -124,11 +124,13 @@ function heightAt(l,x,z){
   const R = l.r*(.93 + .18*fbm(x*.17+l.x, z*.17+l.z, 3));
   const wx = x + 3*fbm(x*.08+11, z*.08), wz = z + 3*fbm(x*.08, z*.08+23); // warp for twisty shapes
   const size = Math.min(1, l.r/11);
-  let h = .45 + fbm(wx*.11, wz*.11)*2.4*size              // rolling hills
-    + (1-Math.abs(noise(wx*.22, wz*.22)))**3 * size       // ridges
-    + fbm(x*.7, z*.7, 2)*.12;                             // small bumps
+  const d = Math.hypot(x-l.x,z-l.z);
+  const inland = ease((R-d)/(l.r*.55) - .2);                // 0 near the coast, 1 toward the middle
+  let h = .3 + inland*(.15 + fbm(wx*.11, wz*.11)*2.4*size   // rolling hills
+    + (1-Math.abs(noise(wx*.22, wz*.22)))**3 * size)        // ridges
+    + fbm(x*.7, z*.7, 2)*.12;                               // small bumps
   h = Math.max(.08, h);
-  for(const p of l.peaks) h += p.h*ease(1-Math.hypot(wx-p.x,wz-p.z)/p.r)**1.6;
+  for(const p of l.peaks) h += inland*p.h*ease(1-Math.hypot(wx-p.x,wz-p.z)/p.r)**1.6;
   for(const [fx,fz,fr] of l.flats) h *= ease((Math.hypot(x-fx,z-fz)-fr)/2.5);
   return -2.5 + (2.5+h)*ease((R-Math.hypot(x-l.x,z-l.z))/(l.r*.35));
 }
@@ -492,12 +494,19 @@ function update(dt){
     h.mesh.visible = !!h.source;
     if(!h.source){ h.planted = false; continue; }
     const target = reach(h);
-    if(!h.ready || h.pos.distanceTo(target) > 0.5){ h.pos.copy(target); h.ready = true; } // unsnag
-    const last = h.pos.clone();
+    if(!h.ready || h.pos.distanceTo(target) > 0.5){ h.pos.copy(target); h.ready = true; h.prev = null; } // unsnag
+    // hand movement relative to your body, so the body's own motion doesn't cancel the push
+    const local = target.clone().sub(rig.position);
+    const moved = h.prev ? local.clone().sub(h.prev) : new THREE.Vector3();
+    h.prev = local;
     moveHand(h, target);
+    if(!h.planted){ // a little leeway so a hand skimming the floor still grips
+      const near = contact(h.pos, HAND_R+0.04);
+      if(near){ h.normal.copy(near.n); h.planted = true; }
+    }
     if(h.planted){
       const push = h.normal.clone().multiplyScalar(Math.max(0, h.pos.clone().sub(target).dot(h.normal)));
-      const slide = target.clone().sub(last);
+      const slide = moved;
       slide.addScaledVector(h.normal, -slide.dot(h.normal));
       shift.add(push).addScaledVector(slide, -GRIP);
       count++;
@@ -522,7 +531,7 @@ function update(dt){
     velocity.y -= GRAVITY*dt;
     const hit = moveBody(velocity.clone().multiplyScalar(dt));
     if(hit.grounded) velocity.y = Math.max(velocity.y, 0);
-    if(hit.touched){ // body friction
+    if(hit.touched && velocity.y < 0.5){ // body friction, not while taking off
       const drag = Math.exp(-(hit.grounded ? 8 : 1.5)*dt);
       velocity.x *= drag; velocity.z *= drag;
     }
